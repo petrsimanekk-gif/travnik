@@ -595,7 +595,7 @@ const store = {
   async del(col, id){ if (db) await db.collection(col).doc(id).delete(); else { mem[col].delete(id); emit(col); } },
   sub(col, cb){ if (db) return db.collection(col).onSnapshot(s => cb(s.docs.map(d => ({id:d.id, ...JSON.parse(JSON.stringify(d.data()))}))), e => { console.warn(e); toast("Spojení s databází se přerušilo, obnovte stránku."); }); memSubs[col].push(cb); cb([...mem[col]].map(([id,d])=>({id,...d}))); }
 };
-const save = async (col, obj) => { try { await store.set(col, obj); if (db){ const x = JSON.parse(JSON.stringify(obj)); if (col==="config") S.config = {...DEFAULT_CONFIG, ...x}; else if (Array.isArray(S[col])){ const up = L => L.some(r=>r.id===x.id) ? L.map(r=>r.id===x.id?x:r) : [...L, x]; if (S.all[col]){ S.all[col] = up(S.all[col]); applyScope(); } else S[col] = up(S[col]); } } return true; } catch(e){ console.error(e); toast(e?.code==="quota_exceeded" ? "Databáze je plná." : ["invalid_argument","permission_denied","not_granted","forbidden","unauthenticated"].includes(e?.code) ? (SV ? "Uložení odmítnuto: na tuto změnu nemáte oprávnění." : "Uložení odmítnuto: váš přístup k této stránce je jen pro prohlížení. Požádejte vlastníka CRM, ať vám ve Sdílení dá právo stránku používat.") : "Uložení se nepovedlo."); return false; } };
+const save = async (col, obj) => { try { await store.set(col, obj); if (db){ const x = JSON.parse(JSON.stringify(obj)); if (col==="config") S.config = {...DEFAULT_CONFIG, ...x}; else if (Array.isArray(S[col])){ const up = L => L.some(r=>r.id===x.id) ? L.map(r=>r.id===x.id?x:r) : [...L, x]; if (S.all[col]){ S.all[col] = up(S.all[col]); if (SCOPED.includes(col)) applyScope(); else S[col] = S.all[col]; } else S[col] = up(S[col]); } } return true; } catch(e){ console.error(e); toast(e?.code==="quota_exceeded" ? "Databáze je plná." : ["invalid_argument","permission_denied","not_granted","forbidden","unauthenticated"].includes(e?.code) ? (SV ? "Uložení odmítnuto: na tuto změnu nemáte oprávnění." : "Uložení odmítnuto: váš přístup k této stránce je jen pro prohlížení. Požádejte vlastníka CRM, ať vám ve Sdílení dá právo stránku používat.") : "Uložení se nepovedlo."); return false; } };
 const C = () => S.config;
 const me = () => { const A = acc(); if (A) return A.name; const v = ls.get("stinko-me", null); return v && C().users.includes(v) ? v : (C().users[0] || ""); };
 // ---------- accounts & permissions (prototype: real auth comes with own server) ----------
@@ -2012,6 +2012,26 @@ async function invSubmit(){
 // acc_out = vydané faktury, acc_in = přijaté doklady, acc_bank = pohyby z bankovních výpisů, acc_cfg/main = údaje firmy.
 // Server shows these records only to admins and to accounts with the "accounting" right (see server/accounting.go).
 const USER_ACC_ACTS = ["acc-new","acc-edit","acc-genpw"];
+// without the own server (the claude.ai page) the deal's copy of the invoice is kept here, as server/accounting.go does
+async function accDealSync(id){
+  if (SV) return; const i = accOut(id), d = i && getDeal(i.dealId); if (!d) return;
+  const st = i.status==="paid" ? "paid" : i.status==="cancelled" ? "cancelled" : "open", L = d.invoices||[], old = L.find(x => x.accId===id);
+  const e = {...(old||{}), accId:id, number:i.number, kind:i.kind==="deposit" ? "deposit" : "final", label:i.label||"", total:i.total, vs:i.vs, due:i.due, status:st, pdfId:i.pdfId||"", pdfName:i.pdfName||"", at:old?.at||Date.now(), by:old?.by||me()};
+  const nd = {...d, invoices:old ? L.map(x => x.accId===id ? e : x) : [...L, e]};
+  const kind = OUT_KIND[i.kind]||"Faktura", evs = [];
+  if (!old) evs.push(`🧾 ${kind} ${i.number} vystavena (${czk(i.total)})`);
+  if (old && old.status!==st) evs.push(st==="paid" ? `✓ ${kind} ${i.number} uhrazena (${czk(i.total)})` : st==="cancelled" ? `🧾 ${kind} ${i.number} stornována` : `Úhrada ${kind.toLowerCase()} ${i.number} zrušena`);
+  const target = i.kind!=="deposit" ? null : !old ? "ZF vystavena" : st==="paid" && old.status!=="paid" ? "ZF uhrazena" : null;
+  if (target){ const P = C().phases, cur = P.findIndex(p => p.id===d.phaseId), ti = P.findIndex(p => String(p.name).trim().toLowerCase()===target.toLowerCase());
+    if (ti >= 0 && cur < ti && (cur < 0 || P[cur].kind==="open")){ nd.phaseId = P[ti].id; nd.phaseSince = Date.now(); nd.phaseHistory = [...(d.phaseHistory||[]), {phaseId:P[ti].id, at:Date.now()}].slice(-60); evs.push(`Stav: ${P[cur]?.name||"?"} → ${target} (automatizace Účetnictví)`); } }
+  if (!evs.length && JSON.stringify(old)===JSON.stringify(e)) return;
+  evs.forEach(t => log(nd, t)); await save("deals", nd);
+}
+async function accUpload(file, name){
+  if (SV){ const fd = new FormData(); fd.append("file", file, name || file.name); return (await SV.api("/api/stinko/upload", {body:fd})).id; }
+  if (assets) return (await assets.upload(file)).id;
+  return "";
+}
 const ACC_CATS = ["Materiál a zboží","Subdodávky a montáže","Doprava a PHM","Nájem","Energie","Telefon a internet","Software a služby","Marketing a reklama","Kancelář","Nářadí a vybavení","Pojištění","Bankovní poplatky","Daně a poplatky","Ostatní"];
 const ACC_DEF = {company:{}, accounts:[], vatPayer:false, vatFrom:"", vatPeriod:"month", dueDays:14, dueDepositDays:7, prefixInvoice:"", prefixDeposit:"Z", mailBox:"", footer:"", categories:ACC_CATS};
 const accCfg = () => ({...ACC_DEF, ...(S.acc_cfg.find(x => x.id==="main") || {})});
@@ -2196,15 +2216,14 @@ async function accIssue(id, inv){
   const c = accCfg(), y = (inv.issued||today()).slice(0,4), pre = (inv.kind==="deposit" ? c.prefixDeposit : c.prefixInvoice) + y;
   const n = Math.max(0, ...S.acc_out.filter(x => String(x.number).startsWith(pre)).map(x => Number(String(x.number).slice(pre.length))||0)) + 1;
   const number = pre + String(n).padStart(3,"0"), rec = {...inv, id, number, vs:(inv.kind==="deposit"?"1":"")+number.replace(/\D/g,""), status:"issued", at:Date.now(), by:me(), events:[{at:Date.now(), by:me(), text:"Vystaveno"}]};
-  await save("acc_out", rec); return rec;
+  await save("acc_out", rec); await accDealSync(id); return rec;
 }
 // PDF → upload → attach (and the e-mail draft for the client from the template)
 async function accFinish(id, withMail, tplId){
   const inv = accOut(id); if (!inv) throw new Error("Faktura nenalezena.");
   const bytes = await accPdf(inv), name = `${(OUT_KIND[inv.kind]||"Faktura").replace(/\s+/g,"-")}-${inv.number}.pdf`;
-  if (!SV){ await save("acc_out", {...inv, pdfLocal:true}); return {}; }
-  const fd = new FormData(); fd.append("file", new File([bytes], name, {type:"application/pdf"}), name);
-  const pdfId = (await SV.api("/api/stinko/upload", {body:fd})).id;
+  if (!SV){ const pdfId = assets ? await accUpload(new File([bytes], name, {type:"application/pdf"})) : ""; await save("acc_out", {...inv, pdfId, pdfName:name}); await accDealSync(id); return {}; }
+  const pdfId = await accUpload(new File([bytes], name, {type:"application/pdf"}));
   let mail = {};
   if (withMail && inv.buyer?.email){ const t = tplById(tplId || (inv.kind==="deposit" ? "t-zf" : "t-df")), v = tplVars({dealId:inv.dealId, clientId:inv.clientId});
     mail = {box:accCfg().mailBox||"", to:inv.buyer.email, subject:t ? fillTpl(t.subject, v) : "", body:t ? fillTpl(t.body, v) : "", html:t ? cleanHtml(fillTpl(tplHtml(t), v, true)) : ""}; }
@@ -2215,7 +2234,7 @@ async function accFinish(id, withMail, tplId){
 async function accPayOut(id, body){
   if (SV) return SV.api("/api/stinko/acc/paid", {body:{id, ...body}});
   const i = accOut(id), pays = body.undo ? [] : [...(i.payments||[]), {date:body.date||today(), amount:body.amount || r2(i.total - paidSum(i)), how:body.how||"bank", bankId:body.bankId||""}];
-  const paid = pays.reduce((s,p) => s + p.amount, 0) >= i.total - .005; await save("acc_out", {...i, payments:pays, status:paid ? "paid" : "issued", paidAt:paid ? (body.date||today()) : ""});
+  const paid = pays.reduce((s,p) => s + p.amount, 0) >= i.total - .005; await save("acc_out", {...i, payments:pays, status:paid ? "paid" : "issued", paidAt:paid ? (body.date||today()) : ""}); await accDealSync(id);
 }
 
 // ---- PDF faktury (pdf-lib, the same fonts as the offer) ----
@@ -2333,7 +2352,7 @@ async function accInFiles(list, receipt){
     try {
       let h = null; if (/\.(pdf|isdoc|isdocx)$/i.test(f.name) || f.type==="application/pdf"){ try { const r = await readInvoiceFile(f); if (r.xml) h = isdocHead(r.xml); } catch(e){ console.warn(e); } }
       if (h && h.number && S.acc_in.some(b => b.number===h.number && (b.supplier?.ico||"")===(h.supplier.ico||""))){ dup++; continue; }
-      let fid = ""; if (SV){ const fd = new FormData(); fd.append("file", f, f.name); fid = (await SV.api("/api/stinko/upload", {body:fd})).id; }
+      const fid = await accUpload(f);
       const isImg = /^image\//.test(f.type);
       const rec = {id:uid(), kind:receipt || isImg ? "receipt" : "invoice", status:h ? "ok" : "todo", supplier:h?.supplier || {name:"", ico:"", dic:""}, number:h?.number||"", vs:h?.vs||"", issued:h?.issued||"", duzp:h?.duzp||"", due:h?.due||"",
         total:h ? h.total : "", base:h?.base||"", vat:h?.vat||"", category:"", dealId:"", note:"", files:fid ? [{id:fid, name:f.name, type:f.type}] : [], paid:false, paidAt:"", paidHow:receipt || isImg ? "card" : "bank", at:Date.now(), by:me(), source:h ? "isdoc" : "upload"};
@@ -2573,13 +2592,13 @@ async function accAct(act, a){
     case "acc-out-edit": { if (!need()) break; const i = accOut(id); openModal("accedit", {...JSON.parse(JSON.stringify(i)), _new:false, mail:false}); break; }
     case "acc-out-copy": { if (!need()) break; const i = accOut(id); openModal("accedit", accNewOut({kind:i.kind, clientId:i.clientId, dealId:i.dealId, buyer:{...i.buyer}, lines:JSON.parse(JSON.stringify(i.lines)), note:i.note, account:i.account, payMethod:i.payMethod})); break; }
     case "acc-out-pdf": { const i = accOut(id); if (!i) break; if (i.pdfId) return pdfPreview(blobUrl(i.pdfId), i.pdfName || "faktura.pdf");
-      try { if (ed && SV){ await accFinish(id, false); const j = accOut(id); return pdfPreview(blobUrl(j.pdfId), j.pdfName); } const bytes = await accPdf(i); await saveFile(`${i.number}.pdf`, new Blob([bytes], {type:"application/pdf"})); } catch(e){ console.error(e); toast("PDF se nepodařilo vytvořit: " + (e.message||e)); } break; }
+      try { if (ed && (SV || assets)){ await accFinish(id, false); const j = accOut(id); return pdfPreview(blobUrl(j.pdfId), j.pdfName); } const bytes = await accPdf(i); await saveFile(`${i.number}.pdf`, new Blob([bytes], {type:"application/pdf"})); } catch(e){ console.error(e); toast("PDF se nepodařilo vytvořit: " + (e.message||e)); } break; }
     case "acc-out-mail": { if (!need()) break; const i = accOut(id); try { const r = await accFinish(id, true); toast(r.mailError ? "E-mail se nepřipravil: " + r.mailError : "E-mail s fakturou čeká v Poště → Koncepty."); } catch(e){ toast(e.message); } break; }
     case "acc-out-pay": { if (!need()) break; const amt = r2(toN($("#ao-pamt")?.value)); if (amt <= 0){ toast("Zadejte částku."); break; }
       try { await accPayOut(id, {date:$("#ao-pdate")?.value || today(), amount:amt, how:$("#ao-phow")?.value || "bank"}); toast("Úhrada zapsána"); S.modal.data.pamt = undefined; } catch(e){ toast(e.message); } break; }
     case "acc-out-unpay": if (!need()) break; if (!confirm("Zrušit zapsané úhrady této faktury?")) break; try { await accPayOut(id, {undo:true}); for (const t of S.acc_bank.filter(t => t.match?.id===id)) await save("acc_bank", {...t, match:null}); toast("Úhrada zrušena"); } catch(e){ toast(e.message); } break;
     case "acc-out-storno": if (!need()) break; if (!confirm("Stornovat fakturu? Číslo zůstane v řadě, faktura se označí jako stornovaná.")) break;
-      try { if (SV) await SV.api("/api/stinko/acc/storno", {body:{id}}); else await save("acc_out", {...accOut(id), status:"cancelled"}); toast("Faktura stornována"); } catch(e){ toast(e.message); } break;
+      try { if (SV) await SV.api("/api/stinko/acc/storno", {body:{id}}); else { await save("acc_out", {...accOut(id), status:"cancelled"}); await accDealSync(id); } toast("Faktura stornována"); } catch(e){ toast(e.message); } break;
     case "acc-ed-kind": { const m = readAccEd(); m.kind = a.dataset.k; m.due = addDays(m.issued||today(), m.kind==="deposit" ? accCfg().dueDepositDays : accCfg().dueDays); S._forceModal = true; renderOverlay(); break; }
     case "acc-ed-add": { const m = readAccEd(); m.lines.push({name:"", qty:1, unit:"ks", price:"", vat:21}); S._forceModal = true; renderOverlay(); document.querySelector("#acceditform tr[data-i]:last-child .ae-name")?.focus(); break; }
     case "acc-ed-del": { const m = readAccEd(); m.lines.splice(Number(a.dataset.i), 1); if (!m.lines.length) m.lines.push({name:"", qty:1, unit:"ks", price:"", vat:21}); S._forceModal = true; renderOverlay(); break; }
@@ -3935,8 +3954,8 @@ document.addEventListener("change", async e => {
   if (t.id==="stock-cat"){ S.filter = t.value; S.page = 0; render(); return; }
   if (t.id==="acc-in-file" || t.id==="acc-in-file2" || t.id==="acc-in-cam"){ const fs = [...t.files]; t.value = ""; accInFiles(fs, t.id==="acc-in-cam"); return; }
   if (t.id==="acc-bank-file"){ const f0 = t.files?.[0]; t.value = ""; accBankFile(f0); return; }
-  if (t.id==="acc-in-addfile"){ const f0 = t.files?.[0]; t.value = ""; const m = readAccIn(); if (!m || !f0 || !SV) return;
-    try { const fd = new FormData(); fd.append("file", f0, f0.name); const fid = (await SV.api("/api/stinko/upload", {body:fd})).id; m.files = [...(m.files||[]), {id:fid, name:f0.name, type:f0.type}];
+  if (t.id==="acc-in-addfile"){ const f0 = t.files?.[0]; t.value = ""; const m = readAccIn(); if (!m || !f0 || (!SV && !assets)) return;
+    try { const fid = await accUpload(f0); m.files = [...(m.files||[]), {id:fid, name:f0.name, type:f0.type}];
       try { const r = await readInvoiceFile(f0), h = r.xml && isdocHead(r.xml); if (h){ Object.assign(m, {number:m.number||h.number, vs:m.vs||h.vs, issued:m.issued||h.issued, due:m.due||h.due, total:m.total===""?h.total:m.total}); if (!m.supplier?.name) m.supplier = h.supplier; } } catch(e){}
     } catch(e){ toast("Soubor se nepodařilo nahrát."); } S._forceModal = true; renderOverlay(); return; }
   if (t.id==="acc-month"){ if (t.value) S.accMonth = t.value; render(); return; }
