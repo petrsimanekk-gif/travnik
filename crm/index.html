@@ -2415,7 +2415,7 @@ function parseGpc(text){
 }
 async function accBankFile(file){
   if (!file) return; if (!canEdit("accounting")){ toast("Na nahrání výpisu nemáte oprávnění."); return; }
-  const u8 = new Uint8Array(await file.arrayBuffer()); let text = new TextDecoder("utf-8", {fatal:false}).decode(u8); if (text.includes("�")) text = new TextDecoder("windows-1250").decode(u8);
+  const u8 = new Uint8Array(await file.arrayBuffer()); let text = new TextDecoder("utf-8", {fatal:false}).decode(u8); if (text.includes("\uFFFD")) text = new TextDecoder("windows-1250").decode(u8);
   const g = parseGpc(text); if (!g.items.length){ toast("Ve výpisu nejsou žádné pohyby. Stáhněte výpis ve formátu GPC (ABO)."); return; }
   const our = (accCfg().accounts||[]).find(a => String(a.number).split("/")[0].replace(/^0+/,"")===g.account) || null;
   let added = 0; const have = new Set(S.acc_bank.map(t => t.id));
